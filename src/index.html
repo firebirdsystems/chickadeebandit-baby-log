@@ -1123,7 +1123,7 @@ async function loadReminderStatus() {
   if (!canManage() || me?.role === "guest") return;
   if (!DB) {
     reminderStatus = {
-      entitled: true, escalation_entitled: true, context_unsupported: false, cap: 10, app_monitored_count: 1, unmonitored: [],
+      entitled: true, escalation_entitled: true, context_unsupported: false, cap: 100, app_monitored_count: 1, unmonitored: [],
     };
     render();
     return;
@@ -1162,12 +1162,15 @@ function nextRemindersHtml(baby) {
   const live = due.filter(({ dueAt }) => now - dueAt.getTime() <= 120 * 60000);
   if (!live.length) return "";
   const known = !!reminderStatus && !reminderStatusFailed;
+  // A lapsed household is sent nothing: give the due times, not "reminder at".
+  const paused = known && reminderStatus.entitled === false;
   const parts = live.map(({ kind, dueAt }) => {
     const clock = fmtClock(dueAt.toISOString());
     const past = dueAt.getTime() <= now;
-    if (!known) return `${kind.label} ${past ? "was due" : "due"} ${clock}`;
+    if (!known || paused) return `${kind.label} ${past ? "was due" : "due"} ${clock}`;
     return `${kind.label} reminder ${past ? "was due" : "at"} ${clock}${reminderUnmonitored(baby.id, kind.id) ? " (not being sent)" : ""}`;
   });
+  if (paused) parts.push("reminders paused while the household’s plan is inactive");
   return `<p class="muted tiny" data-testid="next-reminders" style="margin:8px 2px 0">${esc(parts.join(" · "))}</p>`;
 }
 
@@ -1203,12 +1206,14 @@ function renderReminders(baby) {
       <div class="tiny">Reminders are sent in a household’s own Baby Log, not yet in a shared space. Set them up in the Baby Log of the home the baby is in.</div>
     </div>`;
   }
-  const notes = [
-    "While someone has a shift running, a reminder goes to whoever is on shift. Otherwise it goes to the adults.",
-    reminderStatus?.escalation_entitled
-      ? "If the reminder still stands 30 minutes later (no new feed or sleep logged, or the long sleep still going), the adults are told too."
-      : "",
-  ].filter(Boolean);
+  const notes = reminderStatus?.entitled === false
+    ? ["Reminders are paused while the household’s plan is inactive. Nothing set here is sent until it is active again."]
+    : [
+      "While someone has a shift running, a reminder goes to whoever is on shift. Otherwise it goes to the adults.",
+      reminderStatus?.escalation_entitled
+        ? "If the reminder still stands 30 minutes later (no new feed or sleep logged, or the long sleep still going), the adults are told too."
+        : "",
+    ].filter(Boolean);
   return `${banner}
     <div class="section-head"><h2>Reminders for ${esc(baby.name)}</h2></div>
     <form class="card stack" id="reminders-form" data-baby-id="${esc(baby.id)}" data-testid="reminders-form">
