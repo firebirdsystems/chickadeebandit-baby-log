@@ -213,10 +213,18 @@ function shiftSpan(shift) {
 /* ── DB helper ─────────────────────────────────────────────────────────────── */
 async function db(sql, params = []) {
   if (!DB) return { rows: [] };
+  return postDb({ sql, params });
+}
+// Several statements in one request; resolves to their results, in order.
+async function dbBatch(statements) {
+  if (!DB) return statements.map(() => ({ rows: [] }));
+  return (await postDb({ statements })).results;
+}
+async function postDb(body) {
   const res = await fetch(DB, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sql, params }),
+    body: JSON.stringify(body),
   });
   const json = await res.json().catch(() => null);
   if (!res.ok || !json || typeof json !== "object" || json.error) throw Object.assign(new Error(json?.error || "Couldn’t reach the hub. Try again."), { status: res.status, code: json?.code });
@@ -241,7 +249,7 @@ async function loadMembers() {
     members = data["family.members"] ?? [];
   }
   memberMap = new Map(members.map((m) => [m.id, m]));
-  me = HUB_MEMBER ?? members[0] ?? { id: "guest", name: "Guest", role: "adult" };
+  me = HUB_MEMBER ?? members[0] ?? { id: "guest", name: "Guest", role: "child" };
 }
 
 async function loadBabies() {
@@ -293,6 +301,20 @@ function trackedWrite(write) {
   };
 }
 
+// Several reads in one request. The hub caps a response at 2 MB, and a log
+// with long notes can fit one read at a time but not all together, so past
+// that they are asked for separately, from then on.
+let readsFitTogether = true;
+async function readTogether(statements) {
+  if (readsFitTogether) {
+    try { return await dbBatch(statements); } catch (err) {
+      if (err.status !== 413) throw err;
+      readsFitTogether = false;
+    }
+  }
+  return Promise.all(statements.map((s) => db(s.sql, s.params)));
+}
+
 async function readEntries() {
   if (!DB) {
     const now = Date.now();
@@ -307,24 +329,26 @@ async function readEntries() {
   // the newest 400 entries would otherwise be invisible, and the database
   // (one running nap per child, migration 004) would refuse every new start.
   // And the doses on their own: a long wait (weekly drops) outlives 400
-  // entries of feeds and diapers.
-  const [res, running, medicines] = await Promise.all([
-    // Written out, not built from ENTRY_COLS: manifest.preload answers them by their text.
-    db("SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries ORDER BY started_at DESC LIMIT 400"),
-    db("SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'sleep' AND (ended_at IS NULL OR ended_at = '')"),
-    readDoses(),
+  // entries of feeds and diapers. The widget (mobile BabyLogBoard) reads them so too.
+  const [res, running, medicines] = await readTogether([
+    // Written out, not built from ENTRY_COLS: manifest.preload answers them by their text,
+    // and answers a batch only when it holds every statement in it.
+    { sql: "SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries ORDER BY started_at DESC LIMIT 400" },
+    { sql: "SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'sleep' AND (ended_at IS NULL OR ended_at = '')" },
+    { sql: "SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'medicine' ORDER BY started_at DESC LIMIT 200" },
   ]);
   const recent = res.rows ?? [];
   const seen = new Set(recent.map((e) => e.id));
-  const more = [...(running.rows ?? []), ...medicines].filter((e) => !seen.has(e.id) && seen.add(e.id));
+  const more = [...(running.rows ?? []), ...(medicines.rows ?? [])].filter((e) => !seen.has(e.id) && seen.add(e.id));
   return [...recent, ...more];
 }
 
-// Every child's recent doses — the widget's read (mobile BabyLogBoard) too.
-// Read again when a new dose is saved, so it is judged against the log as it
-// is then, not as the page last read it.
-async function readDoses() {
-  const res = await db("SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'medicine' ORDER BY started_at DESC LIMIT 200");
+// One child's recent doses, read again when a new dose is saved so it is judged
+// against the log as it is then, not as the page last read it. Its text must
+// match no manifest.preload statement: the hub would answer it with the rows
+// embedded when the page opened, and miss a dose another caregiver gave since.
+async function readDoses(babyId) {
+  const res = await db("SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'medicine' AND baby_id = ? ORDER BY started_at DESC LIMIT 200", [babyId]);
   return res.rows ?? [];
 }
 
@@ -1058,7 +1082,7 @@ function growthChartHtml(baby, rows, key, title, fmt) {
   const dots = byAge ? byAge.dots : chartPoints(series, W, H, 10);
   const bands = byAge ? byAge.lines.map((l) => `
         <polyline fill="none" stroke="${l.z === 0 ? "var(--muted)" : "var(--border-mid)"}" stroke-width="${l.z === 0 ? 1.2 : 0.8}" points="${l.points.map((q) => `${q.x},${q.y}`).join(" ")}" />
-        ${l.label === "2nd" || l.label === "50th" || l.label === "98th" ? `<text x="${W - 2}" y="${l.points.at(-1).y - 2}" text-anchor="end" font-size="8" fill="var(--muted)">${l.label}</text>` : ""}`).join("") : "";
+        ${l.label === "2nd" || l.label === "50th" || l.label === "98th" ? `<text x="${W - 2}" y="${l.points.at(-1).y - 2}" text-anchor="end" font-size="8" fill="var(--muted)">${esc(l.label)}</text>` : ""}`).join("") : "";
   return `
     <div class="card chart" data-testid="growth-chart" data-measure="${esc(key)}">
       <div class="chart-head"><strong>${esc(title)}</strong><span class="muted tiny">${series.length > 1 ? `${esc(fmt(first.value))} on ${esc(fmtDay(first.date))} → ` : ""}${esc(fmt(last.value))} on ${esc(fmtDay(last.date))}${pct != null ? ` · <span data-testid="latest-percentile">${esc(percentileLabel(pct))} percentile</span>` : ""}</span></div>
@@ -1639,7 +1663,7 @@ function openEntryEditor(existing, presetType) {
       const shown = new Set(waitLine.hidden ? [] : waitLine.dataset.key.split(" "));
       const btn = form.querySelector('button[type="submit"]');
       if (btn) btn.disabled = true;
-      doseLog = DB ? await readDoses().catch(() => doseLog) : doseLog;
+      doseLog = DB ? await readDoses(currentBabyId).catch(() => doseLog) : doseLog;
       if (btn) btn.disabled = false;
       if (!modalEl?.contains(form)) return;
       meds = recentMedicines(doseLog, currentBabyId);
@@ -1744,7 +1768,15 @@ document.addEventListener("click", (e) => {
   if (t.hasAttribute("data-delete")) { deleteEntry(t.getAttribute("data-delete")); return; }
   if (t.hasAttribute("data-quick")) {
     const q = t.getAttribute("data-quick");
-    if (q === "sleep") { toggleSleep().catch((err) => { console.error(err); showError(failureLine(err, { action: "save the sleep timer", thing: "entry" })); }); return; }
+    if (q === "sleep") {
+      t.disabled = true;
+      toggleSleep()
+        .catch((err) => { console.error(err); showError(failureLine(err, { action: "save the sleep timer", thing: "entry" })); })
+        // Most outcomes redraw the button. One does not: a start refused while
+        // a form is open puts its message in the form (saveFailed).
+        .finally(() => { t.disabled = false; });
+      return;
+    }
     if (q === "more") { openEntryEditor(null, "note"); return; }
     openEntryEditor(null, q);
   }

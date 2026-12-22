@@ -32,4 +32,14 @@ describe("manifest.preload mirrors the app's first-render reads", () => {
       expect((sql.match(/\?/g) ?? []).length, `${name}: placeholders vs params`).toBe(params.length);
     }
   });
+
+  it("never answers the dose check made before a save", () => {
+    // The hub answers a batch from the preload only when every statement in it
+    // was embedded; otherwise the medicines rows stay unused, and a later read
+    // with the same text would get them as they were when the page opened.
+    const start = html.indexOf("async function readDoses(");
+    const sql = html.slice(start, html.indexOf("\n}\n", start)).match(/db\("([^"]+)"/)?.[1];
+    expect(sql, "readDoses() writes its statement out").toMatch(/^SELECT /);
+    expect(Object.values(manifest.preload).map((p) => norm(p.sql))).not.toContain(norm(sql));
+  });
 });
