@@ -28,7 +28,7 @@ describe("outcomeUnknown", () => {
     }
   });
   it("reads back on a duplicate: a retry that landed collides on its own pinned id", () => {
-    for (const e of [err({ status: 400, code: "UNIQUE_CONSTRAINT" }), err({ status: 400 }, "UNIQUE constraint failed: x.id")]) {
+    for (const e of [err({ status: 400, code: "UNIQUE_CONSTRAINT" }), err({ status: 400 }, "UNIQUE constraint failed: x.id"), err({ status: 409, code: "UNIQUE_CONSTRAINT" }), err({ status: 409 }, "UNIQUE constraint failed: x.id")]) {
       expect(outcomeUnknown(e)).toBe(true);
     }
   });

@@ -3,6 +3,7 @@ import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import vm from "node:vm";
 import { describe, it, expect } from "vitest";
+import { mergeLogReads } from "../src/page-logic.js";
 
 const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/index.html"), "utf-8");
 const between = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
@@ -11,7 +12,7 @@ const between = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, ht
 function page(answer) {
   const posts = [];
   const sandbox = {
-    DB: "/api/db", Response, JSON, Error, Promise, Object, Set, Date,
+    DB: "/api/db", Response, JSON, Error, Promise, Object, Set, Date, mergeLogReads,
     fetch: async (_url, init) => {
       const body = JSON.parse(init.body);
       posts.push(body);

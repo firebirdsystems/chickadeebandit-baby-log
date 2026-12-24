@@ -136,11 +136,17 @@ import {
   summarizeDay, runningSleep, ageLabel, entryDetail, feedKindLabel, diaperKindLabel, searchableFields, failureLine,
   unchangedWriteLine, outcomeUnknown, storedDiffers, SAVED_AS_FIRST,
   sortShifts, runningShift, canEditShift, shiftLength, shiftTimesError, latestHandoff, hoursByMember,
-  localStamp, defaultUnits, gramsFrom, mmFrom, lbOz, fmtWeight, fmtLength, lengthValue, growthError, sortGrowth,
-  growthSeries, chartPoints, ageInDays, whoPercentile, percentileLabel, percentileChart, WHO_MEASURES, defaultRecordRange, recordRangeError, recordUrl,
-  REMINDER_KINDS, reminderMinutes, suggestedMinutes, fmtMinutes, reminderChoices, nextReminders,
-  TEMP_METHODS, tempC100From, tempValue, fmtTemp, isFever, tempError, medicineError, repeatChoices, recentMedicines, knownMedicine, nextDoses, doseWaits, latestTemperature, healthLineChangesAt,
+  localStamp, defaultUnits, lbOz, fmtWeight, fmtLength, lengthValue, growthError, sortGrowth,
+  growthSeries, chartPoints, ageInDays, whoPercentile, percentileLabel, percentileChart, defaultRecordRange, recordRangeError, recordUrl,
+  REMINDER_KINDS, reminderMinutes, suggestedMinutes, fmtMinutes, reminderChoices,
+  TEMP_METHODS, tempValue, repeatChoices, recentMedicines, knownMedicine, nextDoses, doseWaits, latestTemperature, healthLineChangesAt,
 } from "./logic.js";
+import {
+  SHIFT_COLS, GROWTH_COLS, insertBabyStatement, saveRemindersStatement, newEntryRow, insertEntryStatement, updateEntryStatement,
+  endSleepStatement, insertShiftStatement, updateShiftStatement, insertGrowthStatement, updateGrowthStatement, mergeLogReads,
+  entryFieldsFrom, growthFieldsFrom, shiftTimesFrom, doseWaitKey, hasUnseenWait, doseWaitText, healthLineText,
+  reminderUnmonitored, nextRemindersText, anyGrowthPercentile, growthRowText, dayLabel,
+} from "./page-logic.js";
 
 const CONTEXT = window.__CONTEXT_URL ?? "";
 const DB = window.__DB_URL ?? "";
@@ -215,6 +221,8 @@ async function db(sql, params = []) {
   if (!DB) return { rows: [] };
   return postDb({ sql, params });
 }
+// One of page-logic.js's statements.
+function run({ sql, params }) { return db(sql, params); }
 // Several statements in one request; resolves to their results, in order.
 async function dbBatch(statements) {
   if (!DB) return statements.map(() => ({ rows: [] }));
@@ -337,10 +345,7 @@ async function readEntries() {
     { sql: "SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'sleep' AND (ended_at IS NULL OR ended_at = '')" },
     { sql: "SELECT id, baby_id, entry_type, started_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at FROM app_baby_log__entries WHERE entry_type = 'medicine' ORDER BY started_at DESC LIMIT 200" },
   ]);
-  const recent = res.rows ?? [];
-  const seen = new Set(recent.map((e) => e.id));
-  const more = [...(running.rows ?? []), ...(medicines.rows ?? [])].filter((e) => !seen.has(e.id) && seen.add(e.id));
-  return [...recent, ...more];
+  return mergeLogReads(res.rows ?? [], running.rows ?? [], medicines.rows ?? []);
 }
 
 // One child's recent doses, read again when a new dose is saved so it is judged
@@ -369,7 +374,6 @@ async function loadShifts() {
 
 // Every measurement, not a recent window: a growth curve needs the first one.
 // Bounded only so a runaway table cannot stall the page.
-const GROWTH_COLS = "id, baby_id, measured_date, weight_g, length_mm, head_mm, note, created_by, created_by_name, created_at";
 async function loadGrowth() {
   if (!DB) {
     growth = [
@@ -443,8 +447,7 @@ async function addBaby(fields, form) {
   // The form stays open until the hub has the child: nothing is drawn for a
   // row the hub never got.
   try {
-    await db("INSERT INTO app_baby_log__babies (id, name, birth_date, sex, emoji, archived, created_by, created_at) VALUES (?,?,?,?,?,0,?,?)",
-      [row.id, row.name, row.birth_date, row.sex, row.emoji, row.created_by, row.created_at]);
+    await run(insertBabyStatement(row));
   } catch (e) {
     const stored = await landedUnheard(e, "app_baby_log__babies", "id, name, birth_date, sex, emoji, archived, created_by, created_at", id);
     // The id is ours: with the read-back failed (undefined), a UNIQUE answer may be
@@ -515,8 +518,7 @@ async function saveReminders(id, values) {
   const words = { action: "save the reminders", thing: "child" };
   let res, failure = null;
   try {
-    res = await db("UPDATE app_baby_log__babies SET feed_interval_min = ?, wake_window_min = ?, max_nap_min = ? WHERE id = ?",
-      [values.feed_interval_min, values.wake_window_min, values.max_nap_min, id]);
+    res = await run(saveRemindersStatement(id, values));
   } catch (e) { console.error(e); failure = failureLine(e, words); }
   if (!failure && changedNothing(res)) {
     const gone = await rowGone("app_baby_log__babies", id);
@@ -538,12 +540,11 @@ const saveEntry = trackedWrite(async function saveEntry(fields, existingId, pinH
     // the nanny's save must not write back the empty end her form opened with.
     const set = changedFields(opened, fields);
     if ("started_at" in set) set.local_at = householdStamp(set.started_at);
-    const cols = Object.keys(set);
-    if (!cols.length) { error = ""; closeModal(); render(); return; }
+    if (!Object.keys(set).length) { error = ""; closeModal(); render(); return; }
     // The form stays open until the hub has the edit (see saveFailed).
     let res;
     try {
-      res = await db(`UPDATE app_baby_log__entries SET ${cols.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, [...cols.map((c) => set[c]), existingId]);
+      res = await run(updateEntryStatement(existingId, set));
     } catch (e) {
       // Emptying a nap's end while another nap runs for the child.
       if (runningSleepClash(e, fields)) { console.error(e); saveFailed(null, words, SLEEP_RUNNING); return; }
@@ -572,15 +573,10 @@ const saveEntry = trackedWrite(async function saveEntry(fields, existingId, pinH
     // sent on every retry: a try whose answer was lost may have stored the
     // entry, and a second press must find it rather than log it twice.
     const id = pinHost ? (pinHost.rowId ??= crypto.randomUUID()) : crypto.randomUUID();
-    // Every column the INSERT names, so a caller passing only some (the sleep
-    // timer) sends the column's empty value, never a NULL a NOT NULL column refuses.
-    let row = { id, baby_id: currentBabyId, ended_at: null, amount_ml: null, feed_kind: "", diaper_kind: "", temp_c100: null, temp_method: "", med_name: "", med_dose: "", repeat_after_min: null, note: "", ...fields, created_by: me.id, created_by_name: me.name ?? "", created_at: now };
+    let row = newEntryRow(fields, { id, babyId: currentBabyId, me, now });
     let note = "";
     try {
-      await db(
-        "INSERT INTO app_baby_log__entries (id, baby_id, entry_type, started_at, local_at, ended_at, amount_ml, feed_kind, diaper_kind, temp_c100, temp_method, med_name, med_dose, repeat_after_min, note, created_by, created_by_name, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [row.id, row.baby_id, row.entry_type, row.started_at, householdStamp(row.started_at), row.ended_at, row.amount_ml, row.feed_kind, row.diaper_kind, row.temp_c100, row.temp_method, row.med_name, row.med_dose, row.repeat_after_min, row.note, row.created_by, row.created_by_name, row.created_at],
-      );
+      await run(insertEntryStatement(row, householdStamp(row.started_at)));
     } catch (e) {
       const stored = await landedUnheard(e, "app_baby_log__entries", ENTRY_COLS, id);
       // Not ours, and UNIQUE on a running nap: someone else started one for
@@ -668,9 +664,7 @@ const toggleSleep = trackedWrite(async function toggleSleep() {
     entries = entries.map((e) => (e.id === running.id ? { ...running, ended_at: endedAt } : e));
     render();
     let res;
-    // Only a nap that is still running: a page that has not seen another
-    // caregiver end it must not move the wake-up time they recorded.
-    try { res = await db("UPDATE app_baby_log__entries SET ended_at = ? WHERE id = ? AND (ended_at IS NULL OR ended_at = '')", [endedAt, running.id]); }
+    try { res = await run(endSleepStatement(running.id, endedAt)); }
     catch (e) { console.error(e); entries = prev; showError(failureLine(e, words)); return; }
     if (changedNothing(res)) {
       let stored;
@@ -705,8 +699,7 @@ const toggleSleep = trackedWrite(async function toggleSleep() {
 // the next person reads first. Anyone with the app may log one; the hub
 // stamps it with them. The writer or any adult may correct it; only an adult
 // may remove it.
-const SHIFT_COLS = "id, member_id, member_name, started_at, ended_at, shift_date, summary, handoff, created_at, updated_at";
-
+//
 // Set while a start is on its way: the new shift only joins the list once the
 // hub has answered, so without this a second tap in that gap starts another.
 let startingShift = false;
@@ -727,8 +720,7 @@ async function startShift() {
   }
   let row = shiftPin;
   try {
-    if (DB) await db(`INSERT INTO app_baby_log__shifts (${SHIFT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      [row.id, row.member_id, row.member_name, row.started_at, row.ended_at, row.shift_date, row.summary, row.handoff, row.created_at, row.updated_at]);
+    if (DB) await run(insertShiftStatement(row));
   } catch (e) {
     const stored = await landedUnheard(e, "app_baby_log__shifts", SHIFT_COLS, row.id);
     // Not ours, and UNIQUE: this person already has a shift running, started
@@ -788,10 +780,9 @@ async function saveShift(id, fields, pinHost, rewrite = false) {
   if (!shift || !canEditShift(me, shift, isAdult(me))) return;
   const stamp = (pinHost.stamp ??= nowIso());
   const set = { ...fields, updated_at: stamp };
-  const cols = Object.keys(set);
   let res;
   try {
-    res = await db(`UPDATE app_baby_log__shifts SET ${cols.map((c) => `${c} = ?`).join(", ")} WHERE id = ? AND updated_at = ?`, [...cols.map((c) => set[c]), id, shift.updated_at]);
+    res = await run(updateShiftStatement(id, set, shift.updated_at));
   } catch (e) { saveFailed(e, words); return; }
   if (changedNothing(res)) {
     let fresh;
@@ -861,11 +852,7 @@ function openShiftEditor(id, end = false) {
   modalEl.querySelector("#shift-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
     const line = ev.currentTarget.querySelector("[data-form-error]");
-    const toIso = (raw) => { const d = new Date(raw); return Number.isNaN(d.getTime()) ? null : d.toISOString(); };
-    const startRaw = document.getElementById("sh-start").value;
-    const endRaw = document.getElementById("sh-end").value;
-    const startedAt = startRaw ? toIso(startRaw) : "";
-    const endedAt = endRaw ? toIso(endRaw) : (end ? null : "");
+    const { startedAt, endedAt } = shiftTimesFrom(document.getElementById("sh-start").value, document.getElementById("sh-end").value, end);
     const problem = shiftTimesError(startedAt ?? "", endedAt);
     if (problem) { line.textContent = problem; line.hidden = false; return; }
     line.hidden = true;
@@ -949,8 +936,7 @@ async function saveGrowth(fields, existingId, form) {
   if (existingId) {
     let res;
     try {
-      res = await db("UPDATE app_baby_log__growth SET measured_date=?, weight_g=?, length_mm=?, head_mm=?, note=? WHERE id=?",
-        [fields.measured_date, fields.weight_g, fields.length_mm, fields.head_mm, fields.note, existingId]);
+      res = await run(updateGrowthStatement(existingId, fields));
     } catch (e) { saveFailed(e, words); return; }
     if (changedNothing(res)) {
       const gone = await rowGone("app_baby_log__growth", existingId);
@@ -965,8 +951,7 @@ async function saveGrowth(fields, existingId, form) {
     let row = { id, baby_id: currentBabyId, ...fields, created_by: me.id, created_by_name: me.name ?? "", created_at: nowIso() };
     let note = "";
     try {
-      await db(`INSERT INTO app_baby_log__growth (${GROWTH_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        [row.id, row.baby_id, row.measured_date, row.weight_g, row.length_mm, row.head_mm, row.note, row.created_by, row.created_by_name, row.created_at]);
+      await run(insertGrowthStatement(row));
     } catch (e) {
       const stored = await landedUnheard(e, "app_baby_log__growth", GROWTH_COLS, id);
       if (!stored) {
@@ -1037,21 +1022,15 @@ function openGrowthEditor(existing) {
       </div>
     </form>`);
   modalEl.querySelector("[data-autofocus]")?.focus();
-  const opened = Object.fromEntries(["g-lb", "g-oz", "g-kg", "g-length", "g-head"].map((id) => [id, document.getElementById(id)?.value ?? ""]));
+  // Only one of pounds-and-ounces and kilograms is on the form.
+  const readForm = () => {
+    const val = (id) => document.getElementById(id)?.value ?? "";
+    return { date: val("g-date"), lb: val("g-lb"), oz: val("g-oz"), kg: val("g-kg"), length: val("g-length"), head: val("g-head"), note: val("g-note") };
+  };
+  const opened = readForm();
   modalEl.querySelector("#growth-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const val = (id) => document.getElementById(id)?.value ?? "";
-    // A measure whose fields still hold what the form opened with keeps its
-    // stored value: the form shows it rounded (0.1 oz, 0.1 in), and converting
-    // that back would move a number nobody changed.
-    const untouched = (...ids) => !!g && ids.every((id) => val(id) === (opened[id] ?? ""));
-    const fields = {
-      measured_date: val("g-date"),
-      weight_g: untouched("g-lb", "g-oz", "g-kg") ? g.weight_g : gramsFrom({ units, lb: val("g-lb"), oz: val("g-oz"), kg: val("g-kg") }),
-      length_mm: untouched("g-length") ? g.length_mm : mmFrom(val("g-length"), units),
-      head_mm: untouched("g-head") ? g.head_mm : mmFrom(val("g-head"), units),
-      note: val("g-note").trim(),
-    };
+    const fields = growthFieldsFrom(readForm(), { existing: g, opened, units });
     const line = ev.currentTarget.querySelector("[data-form-error]");
     const problem = growthError(fields, hubToday());
     if (problem) { line.textContent = problem; line.hidden = false; return; }
@@ -1097,9 +1076,7 @@ function growthChartHtml(baby, rows, key, title, fmt) {
 function renderGrowth(baby) {
   const rows = growth.filter((g) => g.baby_id === baby.id);
   const weight = (v) => fmtWeight(v, units), length = (v) => fmtLength(v, units);
-  const pct = (g, key) => whoPercentile(key, g[key], baby.sex, baby.birth_date, g.measured_date);
-  const withPct = (text, p) => (p == null ? text : `${text} (${percentileLabel(p)})`);
-  const anyPct = rows.some((g) => Object.keys(WHO_MEASURES).some((k) => pct(g, k) != null));
+  const anyPct = anyGrowthPercentile(rows, baby);
   return `
     <div class="section-head">
       <h2>Growth</h2>
@@ -1123,7 +1100,7 @@ function renderGrowth(baby) {
         <div class="entry" data-testid="growth-row">
           <div class="entry-body">
             <div class="entry-title">${esc(fmtDay(g.measured_date))}</div>
-            <div class="entry-meta">${esc([g.weight_g != null ? withPct(weight(g.weight_g), pct(g, "weight_g")) : "", g.length_mm != null ? withPct(`${length(g.length_mm)} long`, pct(g, "length_mm")) : "", g.head_mm != null ? withPct(`head ${length(g.head_mm)}`, pct(g, "head_mm")) : ""].filter(Boolean).join(" · "))}</div>
+            <div class="entry-meta">${esc(growthRowText(g, baby, units))}</div>
             ${g.note ? `<div class="entry-meta">${esc(g.note)}</div>` : ""}
             <div class="entry-meta">${esc(rowName(g.created_by_name, g.created_by))}</div>
           </div>
@@ -1167,49 +1144,14 @@ async function loadReminderStatus() {
   if (view === "reminders" || view === "log") render();
 }
 
-/** True when the hub says it is not sending this child's reminder (over the allowance). */
-function reminderUnmonitored(babyId, kindId) {
-  return (reminderStatus?.unmonitored ?? []).some((u) => u.subject_id === babyId && u.kind_id === kindId);
-}
-
-// "Feed reminder at 3:40 PM · Wake window reminder at 4:10 PM", under the day's
-// summary. Nothing in a shared space, where the hub does not send them. Without
-// the hub's status (a guest is refused it; or the check failed) whether it is
-// sent is unknown, so the line gives the due time the parents set, which is
-// true either way: "Feed due 3:40 PM".
 function nextRemindersHtml(baby) {
-  if (reminderStatus?.context_unsupported) return "";
-  const due = nextReminders(baby, entries);
-  // The hub gives up on a reminder 120 minutes after it fell due
-  // (MAX_LATE_MINUTES), so the page stops showing it then too.
-  const now = Date.now();
-  const live = due.filter(({ dueAt }) => now - dueAt.getTime() <= 120 * 60000);
-  if (!live.length) return "";
-  const known = !!reminderStatus && !reminderStatusFailed;
-  // A lapsed household is sent nothing: give the due times, not "reminder at".
-  const paused = known && reminderStatus.entitled === false;
-  const parts = live.map(({ kind, dueAt }) => {
-    const clock = fmtClock(dueAt.toISOString());
-    const past = dueAt.getTime() <= now;
-    if (!known || paused) return `${kind.label} ${past ? "was due" : "due"} ${clock}`;
-    return `${kind.label} reminder ${past ? "was due" : "at"} ${clock}${reminderUnmonitored(baby.id, kind.id) ? " (not being sent)" : ""}`;
-  });
-  if (paused) parts.push("reminders paused while the household’s plan is inactive");
-  return `<p class="muted tiny" data-testid="next-reminders" style="margin:8px 2px 0">${esc(parts.join(" · "))}</p>`;
+  const text = nextRemindersText(baby, entries, { status: reminderStatus, statusFailed: reminderStatusFailed, now: Date.now(), clock: fmtClock });
+  return text && `<p class="muted tiny" data-testid="next-reminders" style="margin:8px 2px 0">${esc(text)}</p>`;
 }
 
-// "Last temperature 101.2 °F, fever, 1:05 PM · Infant Tylenol 2.5 ml at 2:10 PM,
-// not again before 6:10 PM": what the next caregiver must know first. The
-// latest reading of the last day, and each medicine still inside its wait.
 function healthLineHtml(temp, waits) {
-  const parts = [];
-  if (temp) parts.push(`Last temperature ${fmtTemp(temp.temp_c100, units)}${isFever(temp.temp_c100, units) ? ", fever" : ""}, ${fmtWhenShort(new Date(temp.started_at))}`);
-  for (const w of waits) parts.push(doseWaitText(w));
-  if (!parts.length) return "";
-  return `<p class="muted tiny" data-testid="health-line" style="margin:8px 2px 0">${esc(parts.join(" · "))}</p>`;
-}
-function doseWaitText(w) {
-  return `${w.name}${w.dose ? ` ${w.dose}` : ""} at ${fmtWhenShort(new Date(w.givenAt))}, not again before ${fmtWhenShort(w.notBefore)}`;
+  const text = healthLineText(temp, waits, units, fmtWhenShort);
+  return text && `<p class="muted tiny" data-testid="health-line" style="margin:8px 2px 0">${esc(text)}</p>`;
 }
 // The clock alone today, the day too when it is not.
 function fmtWhenShort(date) {
@@ -1252,7 +1194,7 @@ function renderReminders(baby) {
           <select id="rem-${kind.id}" data-reminder="${kind.id}">
             <option value="" ${current == null ? "selected" : ""}>Off</option>${options}
           </select>
-          <div class="muted tiny">${esc(kind.what)}${current != null && reminderUnmonitored(baby.id, kind.id) ? ". <strong>Not being sent: the household is using all of its reminder slots.</strong>" : ""}</div>
+          <div class="muted tiny">${esc(kind.what)}${current != null && reminderUnmonitored(reminderStatus, baby.id, kind.id) ? ". <strong>Not being sent: the household is using all of its reminder slots.</strong>" : ""}</div>
         </div>`;
       }).join("")}
       <p class="muted tiny">Suggestions go by ${esc(baby.name)}’s age. They are a starting point, not medical advice: your pediatrician knows your baby.</p>
@@ -1328,15 +1270,6 @@ function viewTabsHtml() {
         ${canManage() ? `<button class="tab ${view === "reminders" ? "active" : ""}" data-view="reminders" data-testid="tab-reminders">Reminders</button>` : ""}
         ${canManage() ? `<button class="btn btn-ghost btn-sm" data-add-baby>+ Child</button>` : ""}
       </div>`;
-}
-
-function dayLabel(key) {
-  const today = dayKey(nowIso());
-  const yesterday = dayKey(new Date(Date.now() - 86400000).toISOString());
-  if (key === today) return "Today";
-  if (key === yesterday) return "Yesterday";
-  const d = new Date(`${key}T12:00:00`);
-  return new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(d);
 }
 
 function renderEntry(e) {
@@ -1615,10 +1548,8 @@ function openEntryEditor(existing, presetType) {
     // Each dose either side it would come too close to, so the check at submit
     // sees one logged on either side since.
     const ws = doseWaits(doseLog, currentBabyId, document.getElementById("f-medname").value, Number.isNaN(start.getTime()) ? new Date() : start, chosen === "" ? null : Number(chosen), pinned);
-    waitLine.textContent = ws.map((w) => `Given: ${doseWaitText(w)}.`).join(" ");
-    // Which doses and waits, for the check at submit: the text changes at
-    // midnight, and two doses logged in the same minute read the same.
-    waitLine.dataset.key = ws.map((w) => `${w.id}|${w.notBefore.toISOString()}`).join(" ");
+    waitLine.textContent = ws.map((w) => `Given: ${doseWaitText(w, fmtWhenShort)}.`).join(" ");
+    waitLine.dataset.key = doseWaitKey(ws);
     waitLine.hidden = !ws.length;
   };
   document.getElementById("f-start").addEventListener("change", showWait);
@@ -1644,13 +1575,9 @@ function openEntryEditor(existing, presetType) {
     showWait();
   });
 
-  // The times as the form opened with them. The inputs hold minutes only, so
-  // a time left alone keeps the stored one rather than being rewritten from
-  // the rounded copy (see saveEntry: only what changed is written).
-  const openedStart = document.getElementById("f-start").value;
-  const openedEnd = document.getElementById("f-end")?.value ?? "";
-  // Likewise the reading: one left alone keeps its stored hundredths.
-  const openedTemp = document.getElementById("f-temp").value;
+  // The times and the reading as the form opened with them: one left alone
+  // keeps what is stored (see entryFieldsFrom).
+  const opened = { start: document.getElementById("f-start").value, end: document.getElementById("f-end")?.value ?? "", temp: document.getElementById("f-temp").value };
   modalEl.querySelector("#entry-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const form = ev.currentTarget;
@@ -1660,7 +1587,7 @@ function openEntryEditor(existing, presetType) {
     // Read before any field is taken, so what is judged is what is saved.
     // Offline, the doses the form has are all there is to judge by.
     if (waitLine && document.getElementById("f-type").value === "medicine") {
-      const shown = new Set(waitLine.hidden ? [] : waitLine.dataset.key.split(" "));
+      const shown = waitLine.hidden ? "" : waitLine.dataset.key;
       const btn = form.querySelector('button[type="submit"]');
       if (btn) btn.disabled = true;
       doseLog = DB ? await readDoses(currentBabyId).catch(() => doseLog) : doseLog;
@@ -1673,55 +1600,22 @@ function openEntryEditor(existing, presetType) {
       // doses, and is no reason to change a wait already filled in.
       showWait();
       // Only while it is still a dose: a type changed during the read saves as it is.
-      const unseen = waitLine.dataset.key.split(" ").some((k) => k && !shown.has(k));
+      const unseen = hasUnseenWait(shown, waitLine.dataset.key);
       if (document.getElementById("f-type").value === "medicine" && !waitLine.hidden && unseen) return;
     }
-    const entryType = document.getElementById("f-type").value;
-    const startRaw = document.getElementById("f-start").value;
-    if (!startRaw) { document.getElementById("f-start").focus(); return; }
-    const endRaw = document.getElementById("f-end")?.value ?? "";
-    const showsEnd = ["sleep", "pump"].includes(entryType);
-    const amountRaw = document.getElementById("f-amount")?.value ?? "";
-    const amount = ["feed", "pump"].includes(entryType) && amountRaw !== "" ? Number(amountRaw) : null;
+    const val = (id) => document.getElementById(id)?.value ?? "";
+    if (!val("f-start")) { document.getElementById("f-start").focus(); return; }
     // Said in the form's own error line: the page's line is under the overlay.
     const line = form.querySelector("[data-form-error]");
-    const start = new Date(startRaw);
-    const end = showsEnd && endRaw ? new Date(endRaw) : null;
-    // toISOString throws on a date it could not parse.
-    if (Number.isNaN(start.getTime()) || (end && Number.isNaN(end.getTime()))) { line.textContent = "Enter a valid date and time."; line.hidden = false; return; }
-    const startedAt = e && startRaw === openedStart ? e.started_at : start.toISOString();
-    const endedAt = e && showsEnd && e.entry_type === entryType && endRaw === openedEnd ? (e.ended_at || null) : (end ? end.toISOString() : null);
-    if (endedAt && endedAt < startedAt) { line.textContent = "End time is before start time."; line.hidden = false; return; }
-    const tempRaw = document.getElementById("f-temp").value;
-    // A reading left alone keeps its stored value and is not judged again: a
-    // stored one the form cannot hold must not block a fix to the note or time.
-    const tempKept = !!e && e.entry_type === "temperature" && tempRaw === openedTemp;
-    const tempC100 = entryType !== "temperature" ? null : tempKept ? e.temp_c100 : tempC100From(tempRaw, units);
-    const repeatRaw = document.getElementById("f-repeat").value;
-    const med = entryType !== "medicine" ? { med_name: "", med_dose: "", repeat_after_min: null } : {
-      med_name: document.getElementById("f-medname").value.trim(),
-      med_dose: document.getElementById("f-meddose").value.trim(),
-      // A stored wait the list cannot show (written some other way) is kept
-      // unless the wait was changed here.
-      repeat_after_min: e && e.entry_type === "medicine" && !repeatPicked ? (e.repeat_after_min ?? null) : repeatRaw === "" ? null : Number(repeatRaw),
-    };
-    const invalid = entryType === "temperature" ? (tempKept ? "" : tempError(tempC100)) : entryType === "medicine" ? medicineError(med) : "";
+    const { fields, error: invalid } = entryFieldsFrom({
+      type: val("f-type"), start: val("f-start"), end: val("f-end"), amount: val("f-amount"), feedKind: val("f-feedkind"), diaperKind: val("f-diaperkind"),
+      temp: val("f-temp"), tempMethod: val("f-method"), medName: val("f-medname"), medDose: val("f-meddose"), repeat: val("f-repeat"), note: val("f-note"),
+    }, { existing: e, opened, units, repeatPicked });
     if (invalid) { line.textContent = invalid; line.hidden = false; return; }
     line.hidden = true;
     const btn = modalEl?.querySelector('button[type="submit"]');
     if (btn) { btn.dataset.label = btn.textContent; btn.disabled = true; btn.textContent = "Saving…"; }
-    saveEntry({
-      entry_type: entryType,
-      started_at: startedAt,
-      ended_at: endedAt,
-      amount_ml: Number.isFinite(amount) ? amount : null,
-      feed_kind: entryType === "feed" ? document.getElementById("f-feedkind").value : "",
-      diaper_kind: entryType === "diaper" ? document.getElementById("f-diaperkind").value : "",
-      temp_c100: tempC100,
-      temp_method: entryType === "temperature" ? document.getElementById("f-method").value : "",
-      ...med,
-      note: document.getElementById("f-note").value.trim(),
-    }, e?.id ?? null, form.dataset, e).catch((err) => saveFailed(err, { action: "save the entry", thing: "entry" }));
+    saveEntry(fields, e?.id ?? null, form.dataset, e).catch((err) => saveFailed(err, { action: "save the entry", thing: "entry" }));
   });
 }
 
