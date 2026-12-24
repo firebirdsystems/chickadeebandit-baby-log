@@ -86,7 +86,7 @@ describe("ageLabel", () => {
   it("scales days → weeks → months → years", () => {
     expect(ageLabel("2026-07-08", now)).toBe("4 days");
     expect(ageLabel("2026-06-01", now)).toBe("5 weeks");
-    expect(ageLabel("2026-01-12", now)).toBe("5 months");
+    expect(ageLabel("2026-01-12", now)).toBe("6 months");
     expect(ageLabel("2023-07-01", now)).toBe("3 years");
   });
   it("empty for missing/future dates", () => {

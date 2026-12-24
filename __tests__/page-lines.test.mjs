@@ -100,5 +100,14 @@ describe("a day's heading", () => {
     const older = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(new Date(2026, 4, 18, 12, 0));
     expect(dayLabel("2026-05-18", now)).toBe(older);
   });
-  it.todo("is Yesterday for the day before also just after midnight on the day after the clocks go forward");
+  it("is Yesterday for the day before also just after midnight on the day after the clocks go forward", () => {
+    const zone = process.env.TZ;
+    try {
+      process.env.TZ = "America/New_York"; // 8 March 2026 is 23 hours long, 1 November 25.
+      expect(dayLabel("2026-03-08", new Date(2026, 2, 9, 0, 30))).toBe("Yesterday");
+      expect(dayLabel("2026-03-07", new Date(2026, 2, 9, 0, 30))).not.toBe("Yesterday");
+      expect(dayLabel("2026-11-01", new Date(2026, 10, 2, 23, 30))).toBe("Yesterday");
+      expect(dayLabel("2026-02-28", new Date(2026, 2, 1, 12, 0))).toBe("Yesterday");
+    } finally { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; }
+  });
 });

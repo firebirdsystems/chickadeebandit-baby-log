@@ -277,7 +277,8 @@ export function growthRowText(g, baby, units) {
 /** "Today" / "Yesterday" / "Sun, Mar 1" for a day of the log. */
 export function dayLabel(key, now = new Date()) {
   const today = dayKey(now.toISOString());
-  const yesterday = dayKey(new Date(now.getTime() - 86400000).toISOString());
+  // The calendar day before, not 24 hours ago: a day the clocks change is 23 or 25 hours long.
+  const yesterday = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
   if (key === today) return "Today";
   if (key === yesterday) return "Yesterday";
   const d = new Date(`${key}T12:00:00`);

@@ -108,17 +108,22 @@ export function runningSleep(entries, babyId) {
     .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))[0] ?? null;
 }
 
-/** "3 weeks" / "5 months" / "2 years" age label from an ISO birth date. */
+/**
+ * "3 weeks" / "5 months" / "2 years" age label from an ISO birth date, counted
+ * in calendar days and months: a month older on the day of the month the child
+ * was born, whatever the time of day.
+ */
 export function ageLabel(birthDate, now = new Date()) {
-  const b = new Date(`${birthDate}T12:00:00`);
-  if (!birthDate || Number.isNaN(b.getTime()) || b > now) return "";
-  const days = Math.floor((now - b) / 86400000);
+  const today = dayKey(now);
+  const days = ageInDays(birthDate, today);
+  if (days == null || days < 0) return "";
   if (days < 14) return `${days} day${days === 1 ? "" : "s"}`;
   if (days < 70) return `${Math.floor(days / 7)} weeks`;
-  const months = Math.floor(days / 30.44);
+  const part = (iso, from, to) => Number(iso.slice(from, to));
+  const months = (part(today, 0, 4) - part(birthDate, 0, 4)) * 12 + part(today, 5, 7) - part(birthDate, 5, 7)
+    - (part(today, 8, 10) < part(birthDate, 8, 10) ? 1 : 0);
   if (months < 24) return `${months} months`;
-  const years = Math.floor(days / 365.25);
-  return `${years} years`;
+  return `${Math.floor(months / 12)} years`;
 }
 
 /** One-line detail string for a timeline entry; a temperature in `units`. */
@@ -702,9 +707,8 @@ const SUGGESTED_UNKNOWN_AGE = { feed: 180, wake_window: 90 };
 /** The value the Reminders tab marks as suggested for the child's age, or null (long sleep). */
 export function suggestedMinutes(kindId, birthDate, now = new Date()) {
   if (!SUGGESTED[kindId]) return null;
-  const born = new Date(`${birthDate}T12:00:00`);
-  if (!birthDate || Number.isNaN(born.getTime()) || born > now) return SUGGESTED_UNKNOWN_AGE[kindId];
-  const days = Math.floor((now - born) / 86400000);
+  const days = ageInDays(birthDate, dayKey(now));
+  if (days == null || days < 0) return SUGGESTED_UNKNOWN_AGE[kindId];
   return SUGGESTED[kindId].find(([below]) => days < below)[1];
 }
 

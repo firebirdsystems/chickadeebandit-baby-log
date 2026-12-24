@@ -97,7 +97,15 @@ describe("the child's age", () => {
   it("is empty for a birth date still ahead or not a date", () => {
     expect(["2026-07-01", "nope", null].map((d) => ageLabel(d, now))).toEqual(["", "", ""]);
   });
-  it.todo("turns 1 year (12 months) on the first birthday, and gains each month on the day of the month the child was born");
+  it("gains each month on the day of the month the child was born", () => {
+    const at = (day, hour = 9) => ageLabel("2025-06-30", new Date(`${day}T${String(hour).padStart(2, "0")}:00:00`));
+    expect(["2025-12-29", "2025-12-30", "2026-06-29", "2026-06-30", "2027-06-29", "2027-06-30", "2028-06-29", "2028-06-30"].map((d) => at(d)))
+      .toEqual(["5 months", "6 months", "11 months", "12 months", "23 months", "2 years", "2 years", "3 years"]);
+  });
+  it("counts days from midnight, not from noon", () => {
+    const at = (day, hour) => ageLabel("2026-06-10", new Date(`${day}T${String(hour).padStart(2, "0")}:30:00`));
+    expect([at("2026-06-10", 0), at("2026-06-11", 0), at("2026-06-11", 23), at("2026-06-24", 7)]).toEqual(["0 days", "1 day", "1 day", "2 weeks"]);
+  });
 });
 
 describe("an entry's line", () => {
@@ -258,6 +266,8 @@ describe("reminders", () => {
       .toEqual([60, 60, 75, 75, 90, 90, 105, 105, 135, 135, 165, 165, 195, 195, 270, 270, 330]);
     expect(at("feed", [0, 55, 56, 182, 183, 900])).toEqual([180, 180, 210, 210, 240, 240]);
     expect(["", "nope", "2026-07-05"].map((d) => suggestedMinutes("wake_window", d, now))).toEqual([90, 90, 90]);
+    // Newborn on the morning of the birth too.
+    expect(suggestedMinutes("wake_window", "2026-06-30", new Date(2026, 5, 30, 8, 0))).toBe(60);
   });
   it("offers every quarter hour of each kind's range, in order, with the stored value in its place", () => {
     const range = (from, to) => Array.from({ length: (to - from) / 15 + 1 }, (_, i) => from + i * 15);
